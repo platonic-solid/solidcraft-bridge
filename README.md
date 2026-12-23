@@ -28,8 +28,15 @@ python3 maclens_bridge.py --port 1977
 `solidcraft-bridge` reads `BRIDGE_API_KEY` from the environment (or `--api-key`).
 When set, every `/v1/*` request must send `Authorization: Bearer <key>`.
 
+To keep the key out of the process list / environment, pass `--api-key-file PATH`
+(or set `BRIDGE_API_KEY_FILE`). The file is read and whitespace-stripped; an
+unreadable or empty file fails loudly at startup. Mode **0600** is recommended — a
+file readable by group/others prints a warning to stderr but still works.
+`--api-key` and `--api-key-file` are mutually exclusive; a key file takes
+precedence over `BRIDGE_API_KEY`.
+
 - `/v1/models` — lists `maclens` and `maclens+fm`
-- `/v1/chat/completions` — messages, optional `stream: true` (SSE)
+- `/v1/chat/completions` — messages, optional `stream: true` (SSE, incremental for `maclens+fm`)
 - `GET /health` — liveness + which binaries resolved
 
 ### Point a client at it
@@ -37,6 +44,27 @@ When set, every `/v1/*` request must send `Authorization: Bearer <key>`.
 SolidCraft: *Add agent → API endpoint → OpenAI-compatible* →
 `http://127.0.0.1:1977/v1`, model `maclens+fm` (or `maclens`).
 Any other OpenAI-compatible agent works the same way.
+
+### Streaming
+
+With `"stream": true` the bridge sends `Content-Type: text/event-stream` headers and
+an assistant role chunk immediately, then forwards tokens as they are generated:
+
+- **`maclens+fm`** — spawns `maclens ask --stream` (NDJSON deltas) and relays each
+  delta as an OpenAI `chat.completion.chunk` as soon as it arrives, then a
+  `finish_reason: "stop"` chunk and `data: [DONE]`. The Vision read still happens
+  before the LLM prompt is built, so the first token arrives after Vision finishes.
+  Text-only requests stream the same way (`streamResponse(to:)`).
+- **`maclens`** — pure Vision has no token generation. Its finished report is sent
+  as one or more ordinary content chunks (not incremental) and then stop/`[DONE]`.
+- **Streaming failures** — after the 200 headers have been sent, an upstream error
+  becomes an SSE error frame followed by `data: [DONE]`:
+  `data: {"error":{"message":"...","type":"upstream_error"}}`. It never emits a
+  successful `finish_reason: "stop"`. Errors before the headers (auth, bad model,
+  bad JSON) keep normal HTTP status codes.
+- **Concurrency** — at most `FM_CONCURRENCY` (default **1**) Foundation Models calls
+  run at once; other FM requests wait for a slot. Vision calls are not limited.
+  Setting it higher on a small machine risks memory pressure and slower answers.
 
 ## Safety defaults
 
@@ -51,11 +79,14 @@ Any other OpenAI-compatible agent works the same way.
 
 ## Notes / limits
 
-- The response is built after Vision (+ FM) finishes; **`stream: true` is SSE-shaped
-  but not incremental** (the full answer is chunked after it completes).
+- For `maclens+fm`, `stream: true` is truly incremental once generation starts (the
+  Vision phase still completes before the LLM prompt is built). `maclens` streaming
+  is SSE-shaped delivery of a completed report, not token generation.
 - `maclens` is a CV toolkit, not a chat model: with no image it returns a capability note.
 - `maclens+fm` **fails with HTTP 500** if the language model fails — it will not
-  silently answer with raw OCR.
+  silently answer with raw OCR. In a stream, the same failure is an SSE error frame.
+- `FM_CONCURRENCY` (default 1) bounds in-flight Foundation Models generations;
+  extra requests wait (there is no queue timeout).
 - Foundation Models context is ~4,096 tokens; the OCR report is capped (default 5000
   chars — lower it with `OCR_CHAR_BUDGET` for CJK).
 - One image is analysed (the most recent user image); system + assistant history is

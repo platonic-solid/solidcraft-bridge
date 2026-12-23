@@ -23,20 +23,23 @@ Stdlib only. No network egress except an explicit http(s) image URL.
 """
 import argparse
 import base64
+import contextlib
 import json
 import mimetypes
 import os
 import re
+import select
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 MACLENS_CANDIDATES = [
     os.environ.get("MACLENS_BIN", ""),
@@ -50,6 +53,24 @@ FM_BIN = os.environ.get("FM_BIN", "/usr/bin/fm")
 MACLENS_TIMEOUT = int(os.environ.get("MACLENS_TIMEOUT", "240"))
 FM_TIMEOUT = int(os.environ.get("FM_TIMEOUT", "240"))
 OCR_CHAR_BUDGET = int(os.environ.get("OCR_CHAR_BUDGET", "5000"))
+
+
+def _env_int(name, default):
+    try:
+        return max(1, int(os.environ.get(name, str(default))))
+    except (TypeError, ValueError):
+        return default
+
+
+# Foundation Models runs on a small local machine: at most this many FM
+# generations may be in flight at once (Vision calls are not limited).
+FM_CONCURRENCY = _env_int("FM_CONCURRENCY", 1)
+FM_SEM = threading.BoundedSemaphore(FM_CONCURRENCY)
+
+ASK_INSTRUCTIONS = (
+    "You are answering inside a CAD application. Be concise and concrete. "
+    "When OCR text is supplied, trust it over your own reading of the image."
+)
 
 DATA_URI = re.compile(r"^data:(?P<mime>[\w/+.-]+);base64,(?P<b64>.+)$", re.S)
 
@@ -235,9 +256,7 @@ def ask_fm(prompt, image_path=None):
     binary = maclens_bin()
     if not binary:
         raise RuntimeError("maclens binary not found — it must be the 11-op/ask build")
-    cmd = [binary, "ask", "--instructions",
-           "You are answering inside a CAD application. Be concise and concrete. "
-           "When OCR text is supplied, trust it over your own reading of the image."]
+    cmd = [binary, "ask", "--instructions", ASK_INSTRUCTIONS]
     if image_path:
         cmd += ["--image", image_path]
     cmd += ["--", prompt]
@@ -255,6 +274,146 @@ def ask_fm(prompt, image_path=None):
     return text, secs
 
 
+def _parse_ask_stream_line(raw, parts, state):
+    """Interpret one NDJSON line from `maclens ask --stream`.
+
+    Returns the new delta text (or None) and updates `parts`/`state`.
+    """
+    line = raw.decode("utf-8", "replace").strip()
+    if not line:
+        return None
+    try:
+        ev = json.loads(line)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"maclens ask --stream emitted non-JSON: {line[:200]}") from exc
+    if not isinstance(ev, dict):
+        raise RuntimeError(f"maclens ask --stream emitted unexpected JSON: {line[:200]}")
+    if "error" in ev:
+        raise RuntimeError(f"maclens ask failed: {str(ev.get('error'))[:300]}")
+    etype = ev.get("event")
+    if etype == "delta":
+        delta = ev.get("text") or ""
+        if not isinstance(delta, str):
+            delta = str(delta)
+        if delta:
+            parts.append(delta)
+            return delta
+        return None
+    if etype == "done":
+        state["saw_done"] = True
+        state["done"] = ev.get("text")
+    # Unknown future event kinds are ignored for forward compatibility.
+    return None
+
+
+def stream_ask_fm(prompt, image_path=None):
+    """Run `maclens ask --stream` and yield text deltas as they arrive.
+
+    A generator: yields each new text delta, and its return value is the full
+    text. The child's stdout is read with select() against the FM_TIMEOUT
+    deadline (so a slow model can still stream), and its stderr goes to an
+    anonymous temp file to avoid a full-pipe deadlock — the error text is
+    read after exit. On any exit path the child is killed and reaped.
+    """
+    binary = maclens_bin()
+    if not binary:
+        raise RuntimeError("maclens binary not found — it must be the 11-op/ask build")
+    cmd = [binary, "ask", "--stream", "--instructions", ASK_INSTRUCTIONS]
+    if image_path:
+        cmd += ["--image", image_path]
+    cmd += ["--", prompt]
+
+    started = time.time()
+    deadline = started + FM_TIMEOUT
+    errfile = tempfile.TemporaryFile()
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errfile)
+    except Exception:
+        errfile.close()
+        raise
+
+    parts = []
+    state = {"saw_done": False, "done": None}
+    buf = b""
+    timed_out = False
+    try:
+        fd = proc.stdout.fileno()
+        eof = False
+        while not eof:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                timed_out = True
+                break
+            ready, _, _ = select.select([fd], [], [], remaining)
+            if not ready:
+                timed_out = True
+                break
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                eof = True
+                break
+            buf += chunk
+            while b"\n" in buf:
+                raw, buf = buf.split(b"\n", 1)
+                delta = _parse_ask_stream_line(raw, parts, state)
+                if delta:
+                    yield delta
+        if buf.strip():
+            delta = _parse_ask_stream_line(buf, parts, state)
+            if delta:
+                yield delta
+
+        if timed_out:
+            raise subprocess.TimeoutExpired(cmd, FM_TIMEOUT)
+        try:
+            rc = proc.wait(timeout=max(1.0, deadline - time.time()))
+        except subprocess.TimeoutExpired:
+            raise subprocess.TimeoutExpired(cmd, FM_TIMEOUT)
+        errfile.seek(0)
+        err = errfile.read().decode("utf-8", "replace").strip()
+        if rc != 0:
+            raise RuntimeError(
+                f"maclens ask failed (exit {rc}): {(err or 'no stderr')[:300]}"
+            )
+        if not state["saw_done"]:
+            raise RuntimeError("maclens ask --stream ended without a done event")
+        joined = "".join(parts)
+        done_text = state["done"]
+        if isinstance(done_text, str):
+            if done_text != joined:
+                raise RuntimeError(
+                    "maclens ask --stream: delta text does not match done text"
+                )
+            full = done_text
+        else:
+            full = joined
+        if not full.strip():
+            raise RuntimeError("maclens ask returned no text")
+        return full
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                pass
+        try:
+            proc.stdout.close()
+        except Exception:
+            pass
+        errfile.close()
+
+
+def forward_stream(gen, on_delta):
+    """Forward deltas from a generator and return its StopIteration value."""
+    while True:
+        try:
+            delta = next(gen)
+        except StopIteration as stop:
+            return stop.value
+        on_delta(delta)
+
+
 # ---------------------------------------------------------------- HTTP layer
 
 def completion_body(model, content):
@@ -270,25 +429,6 @@ def completion_body(model, content):
         ],
         "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
     }
-
-
-def stream_body(model, content):
-    """Minimal SSE stream: one role chunk, the whole answer, then stop."""
-    cid = f"chatcmpl-{uuid.uuid4()}"
-    now = int(time.time())
-
-    def chunk(delta, finish=None):
-        return {
-            "id": cid, "object": "chat.completion.chunk", "created": now,
-            "model": model,
-            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
-        }
-
-    frames = [chunk({"role": "assistant"})]
-    for i in range(0, len(content), 400):
-        frames.append(chunk({"content": content[i:i + 400]}))
-    frames.append(chunk({}, "stop"))
-    return frames
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -325,6 +465,7 @@ class Handler(BaseHTTPRequestHandler):
                 "version": VERSION,
                 "maclens": maclens_bin() or "missing",
                 "fm": os.path.isfile(FM_BIN),
+                "fm_concurrency": FM_CONCURRENCY,
                 "models": [
                     {"name": "maclens", "available": maclens_bin() is not None},
                     {"name": "maclens+fm",
@@ -362,8 +503,18 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         model = payload.get("model") or "maclens+fm"
+        if model not in ("maclens", "maclens+fm"):
+            self._error(
+                400,
+                f"unknown model: {str(model)[:80]} (expected 'maclens' or 'maclens+fm')",
+            )
+            return
         streaming = bool(payload.get("stream"))
         question, images = collect(payload.get("messages"))
+
+        if streaming:
+            self._stream_reply(model, question, images)
+            return
 
         try:
             content, meta = self._answer(model, question, images)
@@ -377,19 +528,105 @@ class Handler(BaseHTTPRequestHandler):
         self.log_message("%s model=%s images=%d %.1fs", self.path, model,
                          len(images), meta.get("seconds", 0))
 
-        if not streaming:
-            self._json(200, completion_body(model, content))
-            return
+        self._json(200, completion_body(model, content))
+
+    def _stream_reply(self, model, question, images):
+        """Send SSE headers immediately and stream content as it is produced.
+
+        For maclens+fm the Foundation Model's NDJSON deltas are forwarded as
+        chat.completion.chunk frames as each line arrives. Pure Vision
+        (model `maclens`) has no token stream: its finished report is sent as
+        one or more ordinary content chunks. Failures after the headers are
+        sent become an SSE error frame followed by [DONE] — never a fake stop.
+        """
+        cid = f"chatcmpl-{uuid.uuid4()}"
+        now = int(time.time())
+
+        def chunk(delta, finish=None):
+            return {
+                "id": cid, "object": "chat.completion.chunk", "created": now,
+                "model": model,
+                "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+            }
+
+        def send(obj):
+            self.wfile.write(f"data: {json.dumps(obj)}\n\n".encode())
+            self.wfile.flush()
+
+        def send_error(message):
+            try:
+                send({"error": {"message": message[:500], "type": "upstream_error"}})
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
         self.send_header("Connection", "close")
         self.end_headers()
-        for frame in stream_body(model, content):
-            self.wfile.write(f"data: {json.dumps(frame)}\n\n".encode())
-        self.wfile.write(b"data: [DONE]\n\n")
         self.close_connection = True
+
+        try:
+            send(chunk({"role": "assistant"}))
+        except (BrokenPipeError, ConnectionResetError):
+            self.log_message("client disconnected before generation")
+            return
+
+        try:
+            if model == "maclens":
+                # Pure Vision: no LLM token generation. Compute the report and
+                # deliver it as content chunks (not incremental).
+                content, meta = self._answer(model, question, images)
+                for i in range(0, len(content), 400):
+                    send(chunk({"content": content[i:i + 400]}))
+                total_secs = meta.get("seconds", 0)
+            else:
+                with contextlib.ExitStack() as stack:
+                    image_path = None
+                    vision_secs = 0.0
+                    prompt = question or "Say hello in one short line."
+                    if images:
+                        tmpdir = stack.enter_context(
+                            tempfile.TemporaryDirectory(prefix="maclens-bridge-")
+                        )
+                        path, note = materialize_image(images[0], tmpdir)
+                        if not path:
+                            raise RuntimeError(note)
+                        data, vision_secs = vision_read(path, tmpdir)
+                        report = vision_report(data)
+                        prompt = (
+                            f"USER QUESTION:\n{question or 'Describe this image.'}\n\n"
+                            f"VISION OUTPUT (Apple Vision, exact):\n{report}"
+                        )
+                        image_path = path
+
+                    # Serialise Foundation Models work; Vision above is not
+                    # counted against the semaphore. Context managers release
+                    # it on every exit path, including client disconnect.
+                    fm_started = time.time()
+                    with FM_SEM:
+                        gen = stream_ask_fm(prompt, image_path=image_path)
+                        try:
+                            forward_stream(
+                                gen, lambda d: send(chunk({"content": d}))
+                            )
+                        finally:
+                            gen.close()
+                    total_secs = vision_secs + (time.time() - fm_started)
+
+            send(chunk({}, "stop"))
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+            self.log_message("%s model=%s images=%d %.1fs (stream)",
+                             self.path, model, len(images), total_secs)
+        except (BrokenPipeError, ConnectionResetError):
+            self.log_message("client disconnected during stream")
+        except subprocess.TimeoutExpired:
+            send_error("timed out waiting for the local model")
+        except Exception as exc:  # noqa: BLE001 - surface any local failure in-band
+            send_error(str(exc))
 
     # ---- core
     def _answer(self, model, question, images):
@@ -398,7 +635,8 @@ class Handler(BaseHTTPRequestHandler):
         if not images:
             if model == "maclens":
                 return (self._capability_text(), {"seconds": 0})
-            text, secs = ask_fm(question or "Say hello in one short line.")
+            with FM_SEM:
+                text, secs = ask_fm(question or "Say hello in one short line.")
             return (text, {"seconds": secs})
 
         with tempfile.TemporaryDirectory(prefix="maclens-bridge-") as tmpdir:
@@ -417,7 +655,10 @@ class Handler(BaseHTTPRequestHandler):
                 f"VISION OUTPUT (Apple Vision, exact):\n{report}"
             )
             try:
-                answer, fm_secs = ask_fm(prompt, image_path=path)
+                with FM_SEM:
+                    answer, fm_secs = ask_fm(prompt, image_path=path)
+            except subprocess.TimeoutExpired:
+                raise
             except Exception as exc:
                 # Do not disguise a failed language model as a successful answer:
                 # a caller of model "maclens+fm" asked for reasoning, not OCR.
@@ -440,15 +681,44 @@ def main():
     ap = argparse.ArgumentParser(description="OpenAI-compatible bridge over maclens")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=int(os.environ.get("BRIDGE_PORT", "1977")))
-    ap.add_argument("--api-key", default=os.environ.get("BRIDGE_API_KEY", ""),
+    ap.add_argument("--api-key", default=None,
                     help="require 'Authorization: Bearer <key>' on /v1/* (use on any LAN-bound deployment)")
+    ap.add_argument("--api-key-file", default=None,
+                    help="read the bearer key from PATH (0600 recommended; env: BRIDGE_API_KEY_FILE)")
     ap.add_argument("--allow-local-paths", action="store_true",
                     help="accept local file paths as image references (loopback only)")
     ap.add_argument("--allow-remote-images", action="store_true",
                     help="allow http(s) image URLs (SSRF risk; off by default)")
     args = ap.parse_args()
 
-    API_KEY = args.api_key or ""
+    key_file = args.api_key_file or os.environ.get("BRIDGE_API_KEY_FILE", "").strip()
+    if args.api_key is not None and key_file:
+        ap.error("--api-key and --api-key-file are mutually exclusive")
+    if key_file:
+        try:
+            with open(key_file, "r", encoding="utf-8") as fh:
+                API_KEY = fh.read().strip()
+        except (OSError, UnicodeDecodeError) as exc:
+            print(f"error: cannot read --api-key-file {key_file}: {exc}", file=sys.stderr)
+            raise SystemExit(2)
+        if not API_KEY:
+            print(f"error: --api-key-file {key_file} is empty", file=sys.stderr)
+            raise SystemExit(2)
+        try:
+            mode = os.stat(key_file).st_mode & 0o777
+            if mode & 0o077:
+                print(
+                    f"warning: {key_file} is accessible by group/others "
+                    f"(mode {mode:04o}); chmod 600 it",
+                    file=sys.stderr,
+                )
+        except OSError:
+            pass
+        if os.environ.get("BRIDGE_API_KEY"):
+            print("warning: using --api-key-file; BRIDGE_API_KEY is ignored", file=sys.stderr)
+    else:
+        API_KEY = args.api_key if args.api_key is not None else os.environ.get("BRIDGE_API_KEY", "")
+
     ALLOW_LOCAL_PATHS = bool(args.allow_local_paths)
     ALLOW_REMOTE_IMAGES = bool(args.allow_remote_images)
 
@@ -460,7 +730,10 @@ def main():
     print(f"maclens bridge {VERSION} listening on http://{args.host}:{args.port}/v1", flush=True)
     print(f"  maclens: {maclens_bin() or 'NOT FOUND'}", flush=True)
     print(f"  fm:      {FM_BIN} ({'ok' if os.path.isfile(FM_BIN) else 'missing'})", flush=True)
+    print(f"  fm concurrent requests: {FM_CONCURRENCY}", flush=True)
     print(f"  auth:    {'bearer token required' if API_KEY else 'open (loopback only)'}", flush=True)
+    if key_file:
+        print(f"  api key file: {key_file}", flush=True)
     print(f"  local image paths: {'allowed' if ALLOW_LOCAL_PATHS else 'disabled'}", flush=True)
     try:
         server.serve_forever()
